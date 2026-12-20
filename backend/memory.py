@@ -35,16 +35,16 @@ class Hindsight:
             metadata=metadata or {}
         )
 
-    def recall(self, query, limit=2):
+    def recall(self, query, limit=2, tags=None):
         result = self.client.recall(
             bank_id=self.bank_id,
-            query=query
+            query=query,
+            tags=tags
         )
 
         return SimpleNamespace(
             results=result.results[:limit]
         )
-
     def track_resolution(self, incident_id, incident, status, resolution_details):
         if status not in ("resolved", "failed"):
             raise ValueError("Status must be 'resolved' or 'failed'")

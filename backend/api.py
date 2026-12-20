@@ -1,16 +1,24 @@
 
+import os
+import secrets
 import sqlite3
+
 from pathlib import Path
 from uuid import uuid4
 from typing import Literal
+
+from dotenv import load_dotenv
 
 from fastapi import (
     FastAPI,
     HTTPException,
     UploadFile,
     File,
-    Form
+    Form,
+    Header,
+    Depends
 )
+
 from fastapi.openapi.utils import get_openapi
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -18,13 +26,54 @@ from starlette.concurrency import run_in_threadpool
 
 from .agent import IncidentResponseAgent
 from .memory import Hindsight
+from .intent import IntentClassifier
+
+
+# ------------------------------------------
+# ENVIRONMENT CONFIGURATION
+# ------------------------------------------
+
+load_dotenv()
+
+
+# ------------------------------------------
+# API AUTHENTICATION
+# ------------------------------------------
+
+def verify_api_key(
+    authorization: str = Header(default="")
+):
+    expected_key = os.getenv("INCIDRA36_API_KEY")
+
+    if not expected_key:
+        raise HTTPException(
+            status_code=500,
+            detail="API authentication is not configured."
+        )
+
+    expected_authorization = f"Bearer {expected_key}"
+
+    if not secrets.compare_digest(
+        authorization,
+        expected_authorization
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or missing API key."
+        )
 
 
 # ------------------------------------------
 # DATABASE CONFIGURATION
 # ------------------------------------------
 
-DB_PATH = Path(__file__).resolve().parent.parent / "runbook.db"
+DB_PATH = Path(
+    os.getenv(
+        "DB_PATH",
+        str(Path(__file__).resolve().parent.parent / "runbook.db")
+    )
+)
+DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
 MAX_IMAGE_SIZE = 6 * 1024 * 1024
 MAX_LOG_SIZE = 1 * 1024 * 1024
@@ -33,6 +82,7 @@ MAX_TOTAL_SIZE = 20 * 1024 * 1024
 
 def init_db():
     connection = sqlite3.connect(DB_PATH)
+
     try:
         connection.execute("""
             CREATE TABLE IF NOT EXISTS incidents (
@@ -43,6 +93,7 @@ def init_db():
             )
         """)
         connection.commit()
+
     finally:
         connection.close()
 
@@ -55,9 +106,9 @@ init_db()
 # ------------------------------------------
 
 app = FastAPI(
-    title="RunBook AI",
+    title="Incidra36",
     description="AI-powered incident response and multimodal memory platform",
-    version="1.1.0"
+    version="2.0.0"
 )
 
 app.add_middleware(
@@ -78,6 +129,10 @@ app.add_middleware(
 
 class IncidentRequest(BaseModel):
     description: str = Field(min_length=5, max_length=5000)
+
+
+class AgentMessageRequest(BaseModel):
+    message: str = Field(min_length=2, max_length=5000)
 
 
 class IncidentResponse(BaseModel):
@@ -106,6 +161,7 @@ def save_incident(
     status="analyzed"
 ):
     connection = sqlite3.connect(DB_PATH)
+
     try:
         connection.execute(
             """
@@ -121,6 +177,7 @@ def save_incident(
             )
         )
         connection.commit()
+
     finally:
         connection.close()
 
@@ -145,13 +202,119 @@ def process_multimodal_with_agent(
 
 
 # ------------------------------------------
+# INCIDRA36 AGENT MESSAGE ENDPOINT
+# ------------------------------------------
+
+@app.post("/agent/message")
+async def agent_message(
+    request: AgentMessageRequest,
+    _: None = Depends(verify_api_key)
+):
+
+    try:
+        # Step 1: Classify the user's message.
+        classifier = IntentClassifier()
+
+        classification = await run_in_threadpool(
+            classifier.classify,
+            request.message
+        )
+
+        intent = classification["intent"]
+
+        # Step 2: Handle general technical questions.
+        if intent == "technical_question":
+
+            answer = classification["answer"]
+
+            if not answer:
+                raise HTTPException(
+                    status_code=502,
+                    detail="The classifier did not generate an answer."
+                )
+
+            return {
+                "intent": "technical_question",
+                "answer": answer
+            }
+
+        # Step 3: Ask for clarification if the message is unclear.
+        if intent == "clarification":
+
+            clarification = classification["clarification"]
+
+            if not clarification:
+                clarification = (
+                    "Could you provide more details about "
+                    "the technical issue or question?"
+                )
+
+            return {
+                "intent": "clarification",
+                "clarification": clarification
+            }
+
+        # Step 4: Process actual or suspected incidents.
+        if intent == "incident":
+
+            incident_description = (
+                classification["incident_description"]
+                or request.message
+            )
+
+            remediation_plan = await run_in_threadpool(
+                process_multimodal_with_agent,
+                incident_description,
+                [],
+                []
+            )
+
+            if not remediation_plan:
+                raise HTTPException(
+                    status_code=502,
+                    detail="The incident agent could not generate an analysis."
+                )
+
+            # Step 5: Save the incident in SQLite.
+            incident_id = str(uuid4())
+
+            save_incident(
+                incident_id,
+                incident_description,
+                remediation_plan
+            )
+
+            return {
+                "intent": "incident",
+                "incident_id": incident_id,
+                "description": incident_description,
+                "remediation_plan": remediation_plan,
+                "status": "analyzed"
+            }
+
+        raise HTTPException(
+            status_code=502,
+            detail="The classifier returned an unsupported intent."
+        )
+
+    except HTTPException:
+        raise
+
+    except Exception:
+        raise HTTPException(
+            status_code=502,
+            detail="Agent processing failed. Check the backend logs."
+        )
+
+
+# ------------------------------------------
 # BASIC ENDPOINTS
 # ------------------------------------------
 
 @app.get("/")
 def root():
     return {
-        "message": "Welcome to RunBook AI",
+        "message": "Welcome to Incidra36",
         "status": "running"
     }
 
@@ -160,7 +323,7 @@ def root():
 def health():
     return {
         "status": "healthy",
-        "service": "RunBook AI API"
+        "service": "Incidra36 API"
     }
 
 
@@ -168,7 +331,11 @@ def health():
 # TEXT-ONLY INCIDENT ENDPOINT
 # ------------------------------------------
 
-@app.post("/incidents", response_model=IncidentResponse)
+@app.post(
+    "/incidents",
+    response_model=IncidentResponse,
+    dependencies=[Depends(verify_api_key)]
+)
 def create_incident(request: IncidentRequest):
 
     incident_id = str(uuid4())
@@ -202,10 +369,10 @@ def create_incident(request: IncidentRequest):
     except HTTPException:
         raise
 
-    except Exception as error:
+    except Exception:
         raise HTTPException(
             status_code=500,
-            detail=f"Incident processing failed: {str(error)}"
+            detail="Incident processing failed. Check the backend logs."
         )
 
 
@@ -215,7 +382,8 @@ def create_incident(request: IncidentRequest):
 
 @app.post(
     "/incidents/multimodal",
-    response_model=IncidentResponse
+    response_model=IncidentResponse,
+    dependencies=[Depends(verify_api_key)]
 )
 async def create_multimodal_incident(
     description: str = Form(default=""),
@@ -246,7 +414,7 @@ async def create_multimodal_incident(
                 detail="Maximum 10 log files are allowed."
             )
 
-        # Process screenshots
+        # Process screenshots.
         for image_file in images:
 
             filename = image_file.filename or ""
@@ -279,6 +447,7 @@ async def create_multimodal_incident(
                     b"\x89PNG\r\n\x1a\n"
                 )
                 mime_type = "image/png"
+
             else:
                 valid_image = image_bytes.startswith(
                     b"\xff\xd8\xff"
@@ -295,7 +464,7 @@ async def create_multimodal_incident(
                 (mime_type, image_bytes)
             )
 
-        # Process log files
+        # Process log files.
         for log_file in logs:
 
             filename = log_file.filename or ""
@@ -332,7 +501,7 @@ async def create_multimodal_incident(
                 f"Filename: {filename}\n{log_content}"
             )
 
-        # Check total upload size
+        # Check total upload size.
         if total_size > MAX_TOTAL_SIZE:
             raise HTTPException(
                 status_code=400,
@@ -345,8 +514,6 @@ async def create_multimodal_incident(
             else "Incident submitted using uploaded evidence."
         )
 
-        # Run synchronous Hindsight and Groq processing
-        # in a worker thread to avoid event-loop conflicts.
         remediation_plan = await run_in_threadpool(
             process_multimodal_with_agent,
             incident_description,
@@ -360,7 +527,7 @@ async def create_multimodal_incident(
                 detail="AI could not generate a remediation plan."
             )
 
-        # Save incident to SQLite
+        # Save incident to SQLite.
         incident_id = str(uuid4())
 
         save_incident(
@@ -379,10 +546,10 @@ async def create_multimodal_incident(
     except HTTPException:
         raise
 
-    except Exception as error:
+    except Exception:
         raise HTTPException(
             status_code=500,
-            detail=f"Multimodal incident processing failed: {str(error)}"
+            detail="Multimodal incident processing failed. Check the backend logs."
         )
 
     finally:
@@ -394,7 +561,10 @@ async def create_multimodal_incident(
 # INCIDENT RESOLUTION ENDPOINT
 # ------------------------------------------
 
-@app.post("/incidents/{incident_id}/resolution")
+@app.post(
+    "/incidents/{incident_id}/resolution",
+    dependencies=[Depends(verify_api_key)]
+)
 def record_resolution(
     incident_id: str,
     request: ResolutionRequest
@@ -414,6 +584,7 @@ def record_resolution(
                 """,
                 (incident_id,)
             ).fetchone()
+
         finally:
             connection.close()
 
@@ -444,6 +615,7 @@ def record_resolution(
                 (request.status, incident_id)
             )
             connection.commit()
+
         finally:
             connection.close()
 
@@ -458,10 +630,10 @@ def record_resolution(
     except HTTPException:
         raise
 
-    except Exception as error:
+    except Exception:
         raise HTTPException(
             status_code=500,
-            detail=f"Could not record resolution: {str(error)}"
+            detail="Could not record resolution. Check the backend logs."
         )
 
     finally:

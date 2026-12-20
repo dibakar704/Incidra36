@@ -123,3 +123,10 @@ ipython_config.py
 # PyInstaller
 *.manifest
 *.spec
+
+# Local backup files
+*.save
+
+# Include the Forge Custom UI production build
+!atlassian-forge/incidra36-atlassian/static/incidra36-issue-panel/build/
+!atlassian-forge/incidra36-atlassian/static/incidra36-issue-panel/build/**

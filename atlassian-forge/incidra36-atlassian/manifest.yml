@@ -1,0 +1,30 @@
+modules:
+  jira:issuePanel:
+    - key: incidra36-issue-panel
+      resource: incidra36-issue-panel/entry
+      resolver:
+        function: resolver-3
+      viewportSize: medium
+      title: Incidra36 Incident Investigator
+      icon: https://developer.atlassian.com/platform/forge/images/issue-panel-icon.svg
+
+  function:
+    - key: resolver-3
+      handler: incidra36-issue-panel.handler
+
+resources:
+  - key: incidra36-issue-panel
+    path: static/incidra36-issue-panel/build
+    entry:
+      entry: incidra36-issue-panel.html
+
+permissions:
+  scopes:
+    - read:jira-work
+
+app:
+  runtime:
+    name: nodejs26.x
+    memoryMB: 256
+    architecture: arm64
+  id: ari:cloud:ecosystem::app/6059d844-5125-4779-80b8-6064b5239365
